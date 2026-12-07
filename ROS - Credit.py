@@ -3656,12 +3656,12 @@ def build_credit_master_optimized(
 # 32. STREAMLIT DATA LOAD
 # ============================================================
 
-@st.cache_resource(ttl=900, show_spinner=False)
+@st.cache_resource(ttl=300, show_spinner=False)
 def load_credit_data(extraction_version="ros_portal_sync_loan_level_v7"):
     """
     ONE master load for ALL months.
 
-    Cache duration: 15 minutes in memory (zero dataframe serialization on reruns).
+    Cache duration: 5 minutes in memory (zero dataframe serialization on reruns).
     Month / region / provider / status / consultant filters operate
     only on the returned dataframe and do not call the API again.
     """
@@ -4388,7 +4388,7 @@ with st.spinner("Updating Credit master data..."):
 # PORTAL-SYNC AUDIT: raw loan populations before any month, region,
 # current-status or lead-level grouping. Do not add the population counts
 # and assume they are unique: a loan ID may occur in multiple API tabs.
-if not df.empty and "Internal Loan ID" in df.columns:
+if st.checkbox("Show raw portal audit", key="credit_lazy_raw_audit") and not df.empty and "Internal Loan ID" in df.columns:
     _audit_ids = df["Internal Loan ID"].fillna("").astype(str).str.strip()
     _audit_master = int(_audit_ids[_audit_ids.ne("")].nunique())
     _audit_status = int(df["API Loan Status"].fillna(False).sum()) if "API Loan Status" in df else 0
@@ -4412,7 +4412,7 @@ if not df.empty and "Internal Loan ID" in df.columns:
 # attempts. Missing fields are blank, never guessed or fabricated.
 # The export uses the UNFILTERED master so month/status selections do not
 # silently remove records. One row represents one unique internal loan ID.
-if not df.empty:
+if st.checkbox("Show full master export", key="credit_lazy_master_export") and not df.empty:
     _base_export_columns = [
         "LEAD ID", "Lead Name", "Vendor/Channel Partner Name",
         "Consultant Name", "Region", "Lead District", "Requested Date",
@@ -4476,7 +4476,7 @@ if not df.empty:
 # attempts. Do not equate a unique loan-ID count with a lender-attempt count.
 # This table is deliberately built from reconstructed attempt columns, not
 # by duplicating master loan rows (which would inflate application counts).
-if not df.empty and "LEAD ID" in df.columns:
+if st.checkbox("Show lender history audit", key="credit_lazy_history_audit") and not df.empty and "LEAD ID" in df.columns:
     with st.expander("Loan history reconciliation — lender attempts", expanded=False):
         st.caption(
             "One loan ID may change lender repeatedly. Historical rejected "
@@ -4523,7 +4523,7 @@ if not df.empty and "LEAD ID" in df.columns:
                 })
         _history_df = pd.DataFrame(_history_rows)
         _h1, _h2 = st.columns(2)
-        _h1.metric("Unique master loan IDs", f"{_audit_master:,}")
+        _h1.metric("Unique master loan IDs", f"{df['Internal Loan ID'].nunique():,}")
         _h2.metric("Reconstructed / fallback attempt rows", f"{len(_history_df):,}")
         _focus = st.text_input(
             "Inspect a lead or loan (e.g. LEAD4220 or LOAN2068)",
@@ -4576,7 +4576,7 @@ def clean_series(series):
     return series.fillna("").astype(str).str.strip()
 
 def parse_dashboard_datetime(series):
-    return pd.to_datetime(series, errors="coerce", dayfirst=True)
+    return pd.to_datetime(series, errors="coerce", format="mixed", dayfirst=True)
 
 def safe_pct(numerator, denominator):
     return (numerator / denominator * 100) if denominator else 0.0
@@ -4594,6 +4594,9 @@ for col in [
         dash[col] = ""
     dash[col] = clean_series(dash[col])
 
+dash["Region"] = clean_series(dash["Partner Region"])
+dash.loc[dash["Region"].str.casefold().isin({"", "unknown", "nan", "none", "blank", "blank region", "-"}), "Region"] = "Unmapped Region"
+dash["_requested_dt"] = parse_dashboard_datetime(dash["Requested Date"])
 dash["_login_dt"] = parse_dashboard_datetime(dash["Login Done On"])
 dash["_disbursed_dt"] = parse_dashboard_datetime(dash["Disbursed At"])
 
@@ -4616,7 +4619,7 @@ dash["_confirmed_disbursed"] = (
 
 month_values = pd.concat(
     [
-        dash["_login_dt"].dropna().dt.to_period("M"),
+        dash["_requested_dt"].dropna().dt.to_period("M"),
         dash.loc[dash["_confirmed_disbursed"], "_disbursed_dt"]
             .dropna()
             .dt.to_period("M"),
@@ -4642,7 +4645,7 @@ month_options = ["All Months"] + list(period_label_map.keys())
 # the exact selected date range.
 
 _all_dates = pd.concat(
-    [dash["_login_dt"].dropna(), dash["_disbursed_dt"].dropna()],
+    [dash["_requested_dt"].dropna(), dash["_disbursed_dt"].dropna()],
     ignore_index=True,
 )
 _min_date = _all_dates.min().date() if not _all_dates.empty else None
@@ -4667,7 +4670,7 @@ with _fperiod:
             selected_date = st.date_input(
                 "Date Range", value=(_min_date, _max_date),
                 min_value=_min_date, max_value=_max_date,
-                help="Exact date range. Login and disbursal dates are evaluated independently.",
+                help="Requested Date for main reporting; disbursal cohort uses disbursal date.",
                 key="credit_period_date_v78",
             )
         selected_months = []
@@ -4806,7 +4809,15 @@ else:
         disbursed_in_period = filtered["_confirmed_disbursed"] & filtered["_disbursed_dt"].dt.to_period("M").isin(_period_set)
         report_label = selected_months[0] if len(selected_months) == 1 else f"{len(selected_months)} Months Selected"
 
-period_login_cases = filtered.loc[login_in_period].copy()
+# One requested-date population; retain independent disbursal masks for Graph 3.
+if period_mode == "Date":
+    requested_in_period = (filtered["_requested_dt"].between(report_start, report_end)
+                           if report_start is not None else pd.Series(False, index=filtered.index))
+elif is_all_periods:
+    requested_in_period = pd.Series(True, index=filtered.index)
+else:
+    requested_in_period = filtered["_requested_dt"].dt.to_period("M").isin(selected_periods)
+period_login_cases = filtered.loc[requested_in_period].copy()
 period_disbursed_cases = filtered.loc[disbursed_in_period].copy()
 
 # Cohort split is always case-accurate: same-month means the login and
@@ -4846,9 +4857,9 @@ def show_kpi_case_dialog(title, case_frame):
         return
 
     case_details = case_frame.copy()
-    if "LEAD ID" in case_details.columns:
-        _ids = clean_series(case_details["LEAD ID"])
-        _with_id = case_details.loc[_ids.ne("")].drop_duplicates("LEAD ID", keep="first")
+    if "Internal Loan ID" in case_details.columns:
+        _ids = clean_series(case_details["Internal Loan ID"])
+        _with_id = case_details.loc[_ids.ne("")].drop_duplicates("Internal Loan ID", keep="first")
         _without_id = case_details.loc[_ids.eq("")]
         case_details = pd.concat([_with_id, _without_id], axis=0).sort_index()
 
@@ -4905,18 +4916,8 @@ def show_kpi_case_dialog(title, case_frame):
 
 KPI_ATTEMPT_SUFFIXES = ["1st", "2nd", "3rd", "4th", "5th"]
 
-# KPI population follows the selected reporting mode.
-# Month: include selected-month logins PLUS confirmed disbursals occurring in
-# the selected month(s), even when those cases were logged in an older month.
-# Date: keep the population tied to Login Done On inside the exact date range.
-if period_mode == "Month":
-    kpi_cases = pd.concat(
-        [period_login_cases, period_disbursed_cases],
-        axis=0,
-    ).copy()
-    kpi_cases = kpi_cases.loc[~kpi_cases.index.duplicated(keep="first")].copy()
-else:
-    kpi_cases = period_login_cases.copy()
+# Main reporting population: Requested Date only.
+kpi_cases = period_login_cases.copy()
 
 # PORTAL SYNC: Count loan APPLICATIONS, not unique lead codes.
 # A lead may have multiple legitimate lender applications. Never deduplicate
@@ -4927,6 +4928,9 @@ if "Internal Loan ID" in kpi_cases.columns:
     _valid = kpi_cases.loc[_loan_ids.ne("")].drop_duplicates("Internal Loan ID", keep="first")
     _blank = kpi_cases.loc[_loan_ids.eq("")]
     kpi_cases = pd.concat([_valid, _blank], axis=0).sort_index()
+
+period_login_cases = kpi_cases
+assert len(kpi_cases) == len(period_login_cases)
 
 # TARGETED MISSING-LOAN AUDIT: compare reported lead/lender pairs at each stage.
 # This is an audit only; it never changes the loan master or KPI calculations.
@@ -5055,18 +5059,7 @@ else:
 total_project_value_kpi = float(_project_value.sum())
 approved_project_value_kpi = float(_project_value.loc[approved_mask].sum())
 
-# Approved card secondary metric intentionally follows the exact Disbursed
-# population shown in its footer (e.g. This Month Disbursed - 128).
-# Therefore the displayed Project Value reconciles to those same 128 cases,
-# not to the current-status Approved count.
-if "Project Value" in period_disbursed_cases.columns:
-    disbursed_project_value_kpi = float(
-        pd.to_numeric(
-            period_disbursed_cases["Project Value"], errors="coerce"
-        ).fillna(0).clip(lower=0).sum()
-    )
-else:
-    disbursed_project_value_kpi = 0.0
+disbursed_project_value_kpi = float(_project_value.loc[approved_disbursed_mask].sum())
 
 pending_project_value_kpi = float(_project_value.loc[pending_mask].sum())
 rejected_project_value_kpi = float(_project_value.loc[rejected_mask].sum())
@@ -5280,7 +5273,7 @@ def _kpi_svg_board():
 
     cards = [
         ("Total Cases", total_cases_kpi, 100.0 if total_cases_kpi else 0.0, total_project_value_kpi, total_attempts_kpi, "Total Attempts", "gTotal", "#13B9FF", "layers"),
-        ("Approved", approved_cases_kpi, approved_rate_kpi, disbursed_project_value_kpi, approved_attempts_kpi, "Attempts", "gApproved", "#20EAB2", "check"),
+        ("Approved", approved_cases_kpi, approved_rate_kpi, approved_project_value_kpi, approved_attempts_kpi, "Attempts", "gApproved", "#20EAB2", "check"),
         ("Pending", pending_cases_kpi, pending_rate_kpi, pending_project_value_kpi, pending_attempts_kpi, "Attempts", "gPending", "#FFC21A", "clock"),
         ("Rejected", rejected_cases_kpi, rejected_rate_kpi, rejected_project_value_kpi, rejected_attempts_kpi, "Attempts", "gRejected", "#FF5C78", "x"),
     ]
@@ -5347,7 +5340,7 @@ _kpi_x = [0.5, 1.5, 2.5, 3.5, 4.27, 4.73]
 _kpi_custom = [["total"], ["approved"], ["pending"], ["rejected"], ["disbursed"], ["not_disbursed"]]
 _kpi_hover = [
     f"<b>Total Cases</b><br>Cases: {total_cases_kpi:,}<br>Project Value: {_format_money_compact(total_project_value_kpi)}<br>Total Attempts: {total_attempts_kpi:,}<extra></extra>",
-    f"<b>Approved</b><br>Cases: {approved_cases_kpi:,}<br>Share: {approved_rate_kpi:.1f}%<br>Project Value: {_format_money_compact(disbursed_project_value_kpi)}<br>Attempts: {approved_attempts_kpi:,}<extra></extra>",
+    f"<b>Approved</b><br>Cases: {approved_cases_kpi:,}<br>Share: {approved_rate_kpi:.1f}%<br>Project Value: {_format_money_compact(approved_project_value_kpi)}<br>Attempts: {approved_attempts_kpi:,}<extra></extra>",
     f"<b>Pending</b><br>Cases: {pending_cases_kpi:,}<br>Share: {pending_rate_kpi:.1f}%<br>Project Value: {_format_money_compact(pending_project_value_kpi)}<br>Attempts: {pending_attempts_kpi:,}<extra></extra>",
     f"<b>Rejected</b><br>Cases: {rejected_cases_kpi:,}<br>Share: {rejected_rate_kpi:.1f}%<br>Project Value: {_format_money_compact(rejected_project_value_kpi)}<br>Attempts: {rejected_attempts_kpi:,}<extra></extra>",
     f"<b>Approved & Disbursed</b><br>Cases: {approved_disbursed_cases_kpi:,}<br>Share of Approved: {approved_disbursed_share_kpi:.1f}%<br>Project Value: {_format_money_compact(approved_disbursed_project_value_kpi)}<extra></extra>",
@@ -5485,17 +5478,17 @@ analysis_1_col, analysis_2_col, analysis_3_col = st.columns(
 # Hover = current status composition for that login day.
 # ------------------------------------------------------------
 with analysis_1_col:
-    st.markdown(f"### 1. Login Volume Trend — {report_label}")
+    st.markdown(f"### 1. Request Volume Trend — {report_label}")
     st.markdown("<div style='height:18px'></div>", unsafe_allow_html=True)
 
     _day_source = period_login_cases.copy()
 
     if _day_source.empty:
-        st.info("No login records for the selected filters.")
+        st.info("No requested cases for the selected filters.")
 
     elif is_all_periods:
-        _day_source["_PlotPeriod"] = _day_source["_login_dt"].dt.to_period("M")
-        _day_source["_PlotLabel"] = _day_source["_login_dt"].dt.strftime("%b %Y")
+        _day_source["_PlotPeriod"] = _day_source["_requested_dt"].dt.to_period("M")
+        _day_source["_PlotLabel"] = _day_source["_requested_dt"].dt.strftime("%b %Y")
         _period_order = sorted(
             _day_source["_PlotPeriod"].dropna().unique()
         )
@@ -5553,7 +5546,7 @@ with analysis_1_col:
                 marker=dict(size=9),
                 hovertemplate=(
                     "<b>%{x}</b><br>"
-                    "Total Logins: <b>%{y}</b><br><br>"
+                    "Total Requests: <b>%{y}</b><br><br>"
                     "%{customdata[0]}"
                     "<extra></extra>"
                 ),
@@ -5563,8 +5556,8 @@ with analysis_1_col:
         fig.update_layout(
             height=320,
             margin=dict(l=8, r=8, t=12, b=22),
-            xaxis_title="Login Month",
-            yaxis_title="Number of Logins",
+            xaxis_title="Requested Month",
+            yaxis_title="Number of Requests",
             showlegend=False,
             hovermode="closest",
         )
@@ -5589,7 +5582,7 @@ with analysis_1_col:
             }
         )
 
-        _day_source["Login_Date"] = _day_source["_login_dt"].dt.normalize()
+        _day_source["Login_Date"] = _day_source["_requested_dt"].dt.normalize()
         _day_source["_Status"] = (
             clean_series(_day_source["Current Status"])
             .replace("", "Blank / Unconfirmed")
@@ -5663,7 +5656,7 @@ with analysis_1_col:
                 ),
                 hovertemplate=(
                     "<b>%{customdata[0]}</b><br>"
-                    "Total Logins: <b>%{y}</b><br><br>"
+                    "Total Requests: <b>%{y}</b><br><br>"
                     "%{customdata[1]}"
                     "<extra></extra>"
                 ),
@@ -5674,7 +5667,7 @@ with analysis_1_col:
             height=320,
             margin=dict(l=8, r=8, t=12, b=22),
             xaxis_title=f"Date ({report_start.strftime('%b %Y')})",
-            yaxis_title="Number of Logins",
+            yaxis_title="Number of Requests",
             showlegend=False,
             hovermode="closest",
         )
@@ -5700,7 +5693,7 @@ with analysis_1_col:
 # Hover shows status composition + project-value exposure.
 # ------------------------------------------------------------
 with analysis_2_col:
-    st.markdown("### 2. Region-wise Logins")
+    st.markdown("### 2. Region-wise Requests")
     st.markdown("<div style='height:18px'></div>", unsafe_allow_html=True)
 
     _region_source = period_login_cases.copy()
@@ -5816,7 +5809,7 @@ with analysis_2_col:
                 customdata=_region_custom,
                 hovertemplate=(
                     "<b>%{y}</b><br>"
-                    "Login Cases: <b>%{x}</b> (%{customdata[0]}%)<br>"
+                    "Requested Cases: <b>%{x}</b> (%{customdata[0]}%)<br>"
                     "Approved: <b>%{customdata[1]}</b><br>"
                     "Pending: <b>%{customdata[2]}</b><br>"
                     "Rejected: <b>%{customdata[3]}</b><br>"
@@ -6206,8 +6199,8 @@ with _second_left:
     _g4["Stage"] = clean_series(_g4["Current Status"]).replace(
         "", "Blank / Unconfirmed"
     )
-    _g4["_login_dt_g4"] = parse_dashboard_datetime(_g4["Login Done On"])
-    _g4["_disbursed_dt_g4"] = parse_dashboard_datetime(_g4["Disbursed At"])
+    _g4["_login_dt_g4"] = _g4["_login_dt"]
+    _g4["_disbursed_dt_g4"] = _g4["_disbursed_dt"]
 
     _g4 = _g4.loc[
         ~_g4["Region_Display"].str.casefold().isin(
@@ -6222,7 +6215,8 @@ with _second_left:
         "Login Done",
         "Rejected",
     ]
-    _g4 = _g4.loc[_g4["Stage"].isin(_g4_stage_order)].copy()
+    _g4["Stage"] = _g4["Stage"].replace("", "Unconfirmed")
+    _g4_stage_order += sorted(set(_g4["Stage"]) - set(_g4_stage_order))
 
     # Active / rejected ageing continues through today.
     _g4["_tat_end_g4"] = _today_g4
@@ -6768,7 +6762,7 @@ with _second_right:
     st.markdown("### 5. Lender Disbursement Performance")
     st.markdown("<div style='height:24px'></div>", unsafe_allow_html=True)
 
-    _bank_disb = filtered.loc[disbursed_in_period].copy()
+    _bank_disb = kpi_cases.loc[kpi_cases["_confirmed_disbursed"]].copy()
 
     if _bank_disb.empty:
         st.info("No confirmed disbursals for the selected filters.")
@@ -9544,16 +9538,110 @@ def _t7_pct(n, d):
 def _t7_esc(v):
     return html.escape(clean_text(v))
 
-t7 = attempt_table_source.copy()
+def _graph9_attempt_rows(cases):
+    attempt_rows = []
 
-if t7.empty:
+    for attempt_number, suffix in enumerate(
+        ATTEMPT_SUFFIXES,
+        start=1,
+    ):
+        provider_col = f"{suffix} Provider"
+        stage_col = f"{suffix} Stage"
+        substage_col = f"{suffix} Substage"
+        date_col = f"{suffix} Date"
+
+        if provider_col not in cases.columns:
+            continue
+
+        provider_series = clean_series(
+            cases[provider_col]
+        )
+
+        valid_mask = provider_series.ne("")
+
+        if not valid_mask.any():
+            continue
+
+        temp = pd.DataFrame(
+            {
+                # Preserve the original source-row index so the popup can
+                # retrieve the exact underlying Credit records for this cell.
+                "_CaseIndex":
+                    cases.loc[valid_mask].index,
+
+                "LEAD ID":
+                    cases.loc[valid_mask, "LEAD ID"],
+
+                "Region":
+                    cases.loc[valid_mask, "Region"],
+
+                "Attempt":
+                    attempt_number,
+
+                "Provider":
+                    provider_series.loc[valid_mask],
+
+                "Stage":
+                    (
+                        clean_series(
+                            cases.loc[valid_mask, stage_col]
+                        )
+                        if stage_col in cases.columns
+                        else ""
+                    ),
+
+                "Substage":
+                    (
+                        clean_series(
+                            cases.loc[valid_mask, substage_col]
+                        )
+                        if substage_col in cases.columns
+                        else ""
+                    ),
+
+                "Attempt Date":
+                    (
+                        parse_dashboard_datetime(
+                            cases.loc[valid_mask, date_col]
+                        )
+                        if date_col in cases.columns
+                        else pd.NaT
+                    ),
+            }
+        )
+
+        attempt_rows.append(temp)
+
+
+    if attempt_rows:
+        attempt_month = pd.concat(
+            attempt_rows,
+            ignore_index=True,
+        )
+    else:
+        attempt_month = pd.DataFrame(
+            columns=[
+                "_CaseIndex",
+                "LEAD ID",
+                "Region",
+                "Attempt",
+                "Provider",
+                "Stage",
+                "Substage",
+                "Attempt Date",
+            ]
+        )
+
+    return attempt_month
+
+t7 = _graph9_attempt_rows(kpi_cases)
+
+if kpi_cases.empty:
     st.info("No attempt journey is available for Table 7 under the current filters.")
 else:
     t7["_T7_Attempt"] = pd.to_numeric(t7["Attempt"], errors="coerce")
     t7["_T7_Provider"] = t7["Provider"].apply(clean_text).apply(normalize_provider)
-    t7["_T7_Outcome"] = t7.apply(
-        lambda r: _t7_bucket(r.get("Stage", ""), r.get("Substage", "")), axis=1
-    )
+    t7["_T7_Outcome"] = [_t7_bucket(stage, sub) for stage, sub in zip(t7["Stage"], t7["Substage"])]
     t7 = t7.loc[
         t7["_T7_Attempt"].notna()
         & t7["_T7_Provider"].ne("")
@@ -9561,8 +9649,8 @@ else:
     ].copy()
     t7["_T7_Attempt"] = t7["_T7_Attempt"].astype(int)
 
-    if "Comments" in period_login_cases.columns:
-        _comment_lookup = period_login_cases["Comments"].to_dict()
+    if "Comments" in kpi_cases.columns:
+        _comment_lookup = kpi_cases["Comments"].to_dict()
         t7["_T7_Comment"] = t7["_CaseIndex"].map(_comment_lookup).fillna("").astype(str)
     else:
         t7["_T7_Comment"] = ""
@@ -9578,7 +9666,9 @@ else:
     )
 
     a1 = t7.loc[t7["_T7_Attempt"].eq(1)].copy()
-    total_cases = int(a1["_CaseIndex"].nunique())
+    total_cases = len(kpi_cases)
+    _missing_a1_ids = set(kpi_cases.index) - set(a1["_CaseIndex"])
+    t7 = t7.loc[~t7["_CaseIndex"].isin(_missing_a1_ids)].copy()
 
     latest_t7 = (
         t7.sort_values(["_CaseIndex", "_T7_Attempt"])
@@ -9658,14 +9748,13 @@ else:
         rows = grp.sort_values("_T7_Attempt")
         path = []
         previous_rejected = True
-        for _, rr in rows.iterrows():
-            att = int(rr["_T7_Attempt"])
-            if att < 1 or att > 5:
-                continue
+        for att, provider, outcome, remark in rows[["_T7_Attempt", "_T7_Provider", "_T7_Outcome", "_T7_ShortRemark"]].itertuples(index=False, name=None):
+            att = int(att)
+            if att != len(path) + 1 or att > 5:
+                break
             # A2+ is only a valid continuation when the preceding recorded attempt rejected.
             if att > 1 and not previous_rejected:
                 break
-            provider = rr["_T7_Provider"]
             path.append(provider)
             key = tuple(path)
             node = route_nodes.setdefault(key, {
@@ -9675,12 +9764,11 @@ else:
                 "reason_counts": {}
             })
             node["cases"].add(cid)
-            outcome = rr["_T7_Outcome"]
             if outcome == "Approved":
                 node["approved"].add(cid)
             elif outcome == "Rejected":
                 node["rejected"].add(cid)
-                reason = clean_text(rr["_T7_ShortRemark"]) or "No Remark"
+                reason = clean_text(remark) or "No Remark"
                 node["reason_counts"].setdefault(reason, set()).add(cid)
             else:
                 node["pending"].add(cid)
@@ -9691,6 +9779,18 @@ else:
                 else:
                     node["other"].add(cid)
             previous_rejected = (outcome == "Rejected")
+
+    if _missing_a1_ids:
+        _missing_route = ("No recorded A1",)
+        route_nodes[_missing_route] = {
+            "attempt": 1, "provider": "No recorded A1", "cases": _missing_a1_ids,
+            "approved": set(kpi_cases.loc[approved_mask].index) & _missing_a1_ids,
+            "pending": set(kpi_cases.loc[pending_mask].index) & _missing_a1_ids,
+            "rejected": set(kpi_cases.loc[rejected_mask].index) & _missing_a1_ids,
+            "login": set(), "docs": set(), "other": set(kpi_cases.loc[pending_mask].index) & _missing_a1_ids,
+            "reason_counts": {}
+        }
+    assert sum(len(n["cases"]) for r,n in route_nodes.items() if len(r)==1) == total_cases
 
     nodes_by_attempt = {
         att: sorted(
@@ -9721,7 +9821,7 @@ else:
         _provider = clean_text(_node["provider"])
         _ids = list(_node["cases"])
 
-        st.markdown(f"### A{_att} · {_provider}")
+        st.markdown("### No recorded A1 — current case status" if _route == ("No recorded A1",) else f"### A{_att} · {_provider}")
         st.caption(" → ".join(clean_text(x) for x in _route))
 
         _c1, _c2, _c3, _c4 = st.columns(4)
@@ -9738,8 +9838,8 @@ else:
         ].copy()
 
         # Reuse the already-built filtered master frame. No API call/refetch.
-        _case_rows = period_login_cases.loc[
-            period_login_cases.index.isin(_ids)
+        _case_rows = kpi_cases.loc[
+            kpi_cases.index.isin(_ids)
         ].copy()
         _case_rows["_CaseIndex"] = _case_rows.index
 
@@ -9830,8 +9930,8 @@ else:
     # Display-only cleanup of rejection remarks.
     _tree_case_reason = {}
     if "_T7_ShortRemark" in t7.columns:
-        for _, _rr in t7.iterrows():
-            _tree_case_reason[_rr["_CaseIndex"]] = _tree_reason_label(_rr["_T7_ShortRemark"])
+        for _cid, _remark in zip(t7["_CaseIndex"], t7["_T7_ShortRemark"]):
+            _tree_case_reason[_cid] = _tree_reason_label(_remark)
 
     for _route, _node in route_nodes.items():
         _clean = {}
@@ -9840,13 +9940,14 @@ else:
             _clean.setdefault(_reason, set()).add(_cid)
         _node["_tree_reasons"] = _clean
 
+    _children_index = {}
+    for r, n in route_nodes.items():
+        _children_index.setdefault(r[:-1], []).append((r,n))
+    for children in _children_index.values():
+        children.sort(key=lambda z: (-len(z[1]["cases"]), z[1]["provider"]))
+
     def _tree_children(route):
-        target = len(route) + 1
-        return sorted(
-            [(r, n) for r, n in route_nodes.items()
-             if len(r) == target and r[:-1] == route],
-            key=lambda z: (-len(z[1]["cases"]), z[1]["provider"])
-        )
+        return _children_index.get(route, [])
 
     def _tree_pct(n, d):
         return (float(n) / float(d) * 100.0) if d else 0.0
@@ -9873,6 +9974,11 @@ else:
         return rows
 
     def _tree_card(route, node):
+        if route == ("No recorded A1",):
+            return (f'<a class="t7-card-link" href="#" data-g9node="{_g9_route_to_node_id[route]}">'
+                    f'<div class="bank-card a1"><div class="bank-head"><div class="bank-name">'
+                    f'<b>No recorded A1</b><small>{len(node["cases"]):,} cases</small></div></div>'
+                    '<div class="terminal">Attempt history unavailable or incomplete</div></div></a>')
         att = node["attempt"]
         total = max(len(node["cases"]), 1)
         parent = route[-2] if len(route) > 1 else ""
@@ -9969,7 +10075,7 @@ else:
                 )
                 + '</ul>'
             )
-        elif node["rejected"]:
+        elif node["rejected"] and route != ("No recorded A1",):
             child_html = '<div class="terminal">No further recorded attempt</div>'
 
         return _tree_card(route, node) + child_html
@@ -10524,10 +10630,7 @@ st.markdown("### Interactive Case Details")
 # interactive details contain cases that are either a login in the
 # selected reporting period OR a confirmed disbursement in the period,
 # after all top-level dashboard filters have already been applied.
-detail_scope = filtered.loc[
-    login_in_period
-    | disbursed_in_period
-].copy()
+detail_scope = kpi_cases.copy()
 
 # ------------------------------------------------------------
 # KEEP ALL DATA / ALL AVAILABLE COLUMNS

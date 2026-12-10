@@ -1900,10 +1900,10 @@ def stage_from_event(
         f"{action} {description}"
     ).lower()
 
-    if "rejected" in combined:
+    if "rejected" in combined and "finance" not in combined:
         return "Rejected"
 
-    if "approved" in combined:
+    if "approved" in combined and "finance" not in combined and "disbursed" not in combined:
         return "Approved"
 
     if "login done" in combined:
@@ -2217,9 +2217,7 @@ def get_login_done_on(
         )
 
         value = clean_text(
-            meta.get(
-                "loginDoneAt"
-            )
+            first_nonblank(meta.get("loginDoneAt"), audit_new_snapshot(log).get("loginDoneAt"))
         )
 
         if value:
@@ -2356,7 +2354,10 @@ def get_disbursed_at(
         )
 
         # Prefer an explicit textual transition.
-        if new_substatus.casefold() == "disbursed":
+        if new_substatus.casefold() == "disbursed" or (
+            _numeric_code(new_substatus) == 3 and
+            map_confirmed_main_status(first_nonblank(new_snapshot.get("loanMainStatus"), loan_data.get("loanMainStatus"))) == "Approved"
+        ):
             event_dt = audit_event_datetime(
                 log
             )
@@ -2408,6 +2409,8 @@ def get_status_event_date(loan_data, target_status):
     matched_dt = None
 
     for log in sorted_audit_logs(loan_data):
+        if "loanMainStatus" not in audit_changed_keys(log) and safe_dict(log.get("eventMeta")).get("loanMainStatusTo") is None:
+            continue
         if stage_from_event(log) != target:
             continue
 
@@ -2531,6 +2534,60 @@ def get_partner_info(
 # 31. BUILD ONE FINAL REPORT ROW
 # ============================================================
 
+# Reconcile only confirmed fields and explicitly matched loan audit events.
+def reconcile_credit_sources(list_record, loan_data, lead_detail):
+    detail = dict(loan_data)
+    listing = safe_dict(list_record.get("_loanStatusRecord")) or list_record
+    fields = ("loanProviderName", "totalApprovedAmount", "totalDisbursedAmount",
+              "loanBalanceAmount", "roiPercent", "processingFeePercent", "tenureMonths",
+              "fintechId", "loginDoneAt", "creditOfficerName", "subventionAmount",
+              "subventionAmountHandledBy", "additionalDocChargesPaid", "additionalDocChargesHandledBy",
+              "advanceEmiCount", "advanceEmiAmount", "advanceEmiAmountHandledBy", "customerPayingEmi")
+    detail_time = parse_date(detail.get("updatedAt"))
+    listing_time = parse_date(listing.get("updatedAt"))
+    for key in fields:
+        value = listing.get(key)
+        if value is not None and value != "" and (detail.get(key) in (None, "") or
+            (pd.notna(listing_time) and pd.notna(detail_time) and listing_time > detail_time)):
+            detail[key] = value
+    loan_id = clean_text(list_record.get("_id"))
+    logs = list(safe_list(detail.get("auditLogs")))
+    for log in safe_list(lead_detail.get("auditLogs")):
+        if not isinstance(log, dict):
+            continue
+        meta = safe_dict(log.get("eventMeta"))
+        new = audit_new_snapshot(log)
+        old = audit_old_snapshot(log)
+        # Require explicit internal loan identity; never join on provider or lead alone.
+        ids = [log.get("entityId"), log.get("loanId"), meta.get("loanId"),
+               meta.get("entityId"), new.get("_id"), old.get("_id")]
+        if loan_id and any(clean_text(v) == loan_id for v in ids):
+            logs.append(log)
+    unique = {}
+    import json
+    for log in logs:
+        if isinstance(log, dict):
+            key = clean_text(log.get("_id")) or json.dumps(log, sort_keys=True, default=str)
+            unique[key] = log
+    detail["auditLogs"] = list(unique.values())
+    latest = {}
+    for log in sorted_audit_logs(detail):
+        snapshot = audit_new_snapshot(log)
+        dt = parse_date(audit_event_datetime(log))
+        for key in audit_changed_keys(log):
+            if key in fields and key in snapshot:
+                latest[key] = (snapshot[key], dt)
+    for key, (value, dt) in latest.items():
+        # An explicit newer event can replace a stale value, including a zero.
+        baseline = max([t for t in (detail_time, listing_time) if pd.notna(t)], default=pd.NaT)
+        if detail.get(key) in (None, "") or (pd.notna(dt) and pd.notna(baseline) and dt >= baseline):
+            detail[key] = value
+        elif detail.get(key) == 0 and value not in (None, "", 0) and pd.isna(baseline):
+            # Unknown snapshot age: keep the discrepancy visible, not silently overwrite.
+            print(f"CREDIT AUDIT CONFLICT | {loan_id} | {key}")
+    return detail
+
+
 def build_report_row(
     list_record,
     loan_data,
@@ -2581,6 +2638,8 @@ def build_report_row(
     # ------------------------------------------
     # Lead ID
     # ------------------------------------------
+
+    loan_data = reconcile_credit_sources(list_record, loan_data, lead_detail)
 
     lead_id = clean_text(
         first_nonblank(
@@ -3334,8 +3393,8 @@ def _extract_payload_dict(payload):
     return payload
 
 
-@st.cache_data(ttl=21600, show_spinner=False)
-def _cached_loan_detail(internal_loan_id, extraction_version="ros_listing_status_v3"):
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_loan_detail(internal_loan_id, extraction_version="ros_listing_status_v4"):
     """
     Cache ONE loan detail independently.
 
@@ -3358,7 +3417,7 @@ def _cached_loan_detail(internal_loan_id, extraction_version="ros_listing_status
     return _extract_payload_dict(payload)
 
 
-@st.cache_data(ttl=21600, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def _cached_lead_detail(internal_lead_id):
     internal_lead_id = clean_text(internal_lead_id)
 
@@ -3555,7 +3614,7 @@ def build_credit_master_optimized(
     # -------- Phase 2: unique lead details --------
     lead_ids = []
 
-    for loan_data in all_loan_details.values():
+    for loan_data in list(all_loan_details.values()) + list(loan_list_records):
         if not isinstance(loan_data, dict):
             continue
 
@@ -3573,7 +3632,7 @@ def build_credit_master_optimized(
     missing_lead_ids = [
         lead_id
         for lead_id in dict.fromkeys(lead_ids)
-        if lead_id not in lead_detail_cache
+        if lead_id not in lead_detail_cache or not isinstance(lead_detail_cache[lead_id].get("auditLogs"), list)
     ]
 
     if missing_lead_ids:
@@ -3626,6 +3685,18 @@ def build_credit_master_optimized(
             built_row["API Loan Status"] = "Loan Status" in source_names
             built_row["API Rejected Loan"] = "Rejected Loan" in source_names
             built_row["API Populations"] = ", ".join(source_names)
+            issues = []
+            if built_row.get("Current Status") == "Approved":
+                if not built_row.get("Bank/NBFC"):
+                    issues.append("missing NBFC")
+                if built_row.get("Approved Amount") in (None, "", 0):
+                    issues.append("missing/zero approved amount")
+                if not built_row.get("Login Attempts"):
+                    issues.append("no recorded provider attempts")
+            if built_row.get("Loan Sub Stage") == "Disbursed" and built_row.get("Disbursed Amount") in (None, "", 0):
+                issues.append("missing/zero disbursed amount")
+            if issues:
+                print(f"CREDIT DATA QUALITY | {internal_loan_id} | " + "; ".join(issues), flush=True)
             report_rows.append(built_row)
         except Exception as exc:
             st.session_state.setdefault("_credit_row_build_errors", []).append(
@@ -3657,7 +3728,7 @@ def build_credit_master_optimized(
 # ============================================================
 
 @st.cache_resource(ttl=300, show_spinner=False)
-def load_credit_data(extraction_version="ros_portal_sync_loan_level_v7"):
+def load_credit_data(extraction_version="ros_portal_sync_loan_level_v8"):
     """
     ONE master load for ALL months.
 
